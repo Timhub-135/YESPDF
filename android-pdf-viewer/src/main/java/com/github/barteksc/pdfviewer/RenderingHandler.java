@@ -17,7 +17,6 @@ package com.github.barteksc.pdfviewer;
 
 import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Handler;
@@ -45,7 +44,6 @@ class RenderingHandler extends Handler {
 
     private RectF renderBounds = new RectF();
     private Rect roundedRenderBounds = new Rect();
-    private Matrix renderMatrix = new Matrix();
     private boolean running = false;
 
     RenderingHandler(Looper looper, PDFView pdfView) {
@@ -104,7 +102,7 @@ class RenderingHandler extends Handler {
             Log.e(TAG, "Cannot create bitmap", e);
             return null;
         }
-        calculateBounds(w, h, renderingTask.bounds);
+        calculateBounds(w, h, renderingTask.bounds, pdfFile.getPageCropRect(renderingTask.page));
 
         pdfFile.renderPageBitmap(render, renderingTask.page, roundedRenderBounds, renderingTask.annotationRendering);
 
@@ -113,13 +111,28 @@ class RenderingHandler extends Handler {
                 renderingTask.cacheOrder);
     }
 
-    private void calculateBounds(int width, int height, RectF pageSliceBounds) {
-        renderMatrix.reset();
-        renderMatrix.postTranslate(-pageSliceBounds.left * width, -pageSliceBounds.top * height);
-        renderMatrix.postScale(1 / pageSliceBounds.width(), 1 / pageSliceBounds.height());
+    /**
+     * Maps a slice in display-page coordinates to the page placement passed to
+     * PDFium. The display page is the cropped part of the full page, so the
+     * full page has to be rendered larger by the crop factor and shifted so
+     * that the requested crop slice lands on the bitmap.
+     * <p/>
+     * As in the original implementation, the resulting rectangle is the full
+     * page's placement in bitmap coordinates: its origin may be negative, an
+     * offset of -cropOrigin * fullPagePixelSize, and its size is the full page
+     * pixel size. PDFium then clips it to the bitmap, leaving only the slice.
+     */
+    private void calculateBounds(int width, int height, RectF pageSliceBounds, RectF pageCrop) {
+        float cropWidth = pageCrop.width();
+        float cropHeight = pageCrop.height();
+        float fullPagePixelWidth = width / (pageSliceBounds.width() * cropWidth);
+        float fullPagePixelHeight = height / (pageSliceBounds.height() * cropHeight);
 
-        renderBounds.set(0, 0, width, height);
-        renderMatrix.mapRect(renderBounds);
+        float startX = -(pageCrop.left + pageSliceBounds.left * cropWidth) * fullPagePixelWidth;
+        float startY = -(pageCrop.top + pageSliceBounds.top * cropHeight) * fullPagePixelHeight;
+
+        renderBounds.set(startX, startY,
+                startX + fullPagePixelWidth, startY + fullPagePixelHeight);
         renderBounds.round(roundedRenderBounds);
     }
 

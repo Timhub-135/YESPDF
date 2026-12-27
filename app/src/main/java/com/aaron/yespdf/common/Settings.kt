@@ -25,6 +25,7 @@ object Settings {
     private const val SP_FIRST_CREATE_SHORTCUT = "SP_FIRST_CREATE_SHORTCUT"
     private const val SP_GLOBAL_GREY = "SP_GLOBAL_GREY"
     private const val SP_HIDE_SCROLL_LEVEL_BAR = "SP_HIDE_SCROLL_LEVEL_BAR"
+    private const val SP_PAGE_WIDTH_READING = "SP_PAGE_WIDTH_READING"
 
     var lockLandscape: Boolean
         get() = SPStaticUtils.getBoolean(SP_LOCK_LANDSCAPE, false)
@@ -97,4 +98,11 @@ object Settings {
     var hideScrollLevelBar: Boolean
         get() = SPStaticUtils.getBoolean(SP_HIDE_SCROLL_LEVEL_BAR, false)
         set(value) = SPStaticUtils.put(SP_HIDE_SCROLL_LEVEL_BAR, value)
+
+    /**
+     * 按页面宽度阅读：自动裁掉页面左右留白，让正文贴合屏幕宽度
+     */
+    var pageWidthReading: Boolean
+        get() = SPStaticUtils.getBoolean(SP_PAGE_WIDTH_READING, false)
+        set(value) = SPStaticUtils.put(SP_PAGE_WIDTH_READING, value)
 }

@@ -99,6 +99,7 @@
     <string name="app_lock_landscape">鎖定橫屏</string>
     <string name="app_export_image">導出圖片</string>
     <string name="app_clip">裁切</string>
+    <string name="app_page_width">按頁面寬度</string>
     <string name="app_export_image_succeed">導出成功，圖片存放在根目錄/Pictures/YESPDF</string>
     <string name="app_not_support_external_open">暫不支持外部資源</string>
 

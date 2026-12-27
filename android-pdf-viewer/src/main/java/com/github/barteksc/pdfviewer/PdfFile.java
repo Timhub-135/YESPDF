@@ -34,6 +34,8 @@ import java.util.List;
 class PdfFile {
 
     private static final Object lock = new Object();
+    /** Smallest crop fraction accepted; anything tinier is treated as a bad input. */
+    private static final float MIN_CROP_SIZE = 0.05f;
     private PdfDocument pdfDocument;
     private PdfiumCore pdfiumCore;
     private int pagesCount = 0;
@@ -74,9 +76,13 @@ class PdfFile {
      * (ex: 0, 2, 2, 8, 8, 1, 1, 1)
      */
     private int[] originalUserPages;
+    /** Normalized crop rectangles supplied by the caller, indexed by user page. */
+    private final RectF[] requestedCropRects;
+    /** Validated crop rectangles actually used for layout and rendering. */
+    private RectF[] cropRects;
 
     PdfFile(PdfiumCore pdfiumCore, PdfDocument pdfDocument, FitPolicy pageFitPolicy, Size viewSize, int[] originalUserPages,
-            boolean isVertical, int spacing, boolean autoSpacing, boolean fitEachPage) {
+            boolean isVertical, int spacing, boolean autoSpacing, boolean fitEachPage, RectF[] pageCropRects) {
         this.pdfiumCore = pdfiumCore;
         this.pdfDocument = pdfDocument;
         this.pageFitPolicy = pageFitPolicy;
@@ -85,6 +91,7 @@ class PdfFile {
         this.spacingPx = spacing;
         this.autoSpacing = autoSpacing;
         this.fitEachPage = fitEachPage;
+        this.requestedCropRects = pageCropRects;
         setup(viewSize);
     }
 
@@ -95,8 +102,14 @@ class PdfFile {
             pagesCount = pdfiumCore.getPageCount(pdfDocument);
         }
 
+        cropRects = new RectF[pagesCount];
         for (int i = 0; i < pagesCount; i++) {
-            Size pageSize = pdfiumCore.getPageSize(pdfDocument, documentPage(i));
+            RectF crop = resolveCropRect(i);
+            cropRects[i] = crop;
+            Size fullPageSize = pdfiumCore.getPageSize(pdfDocument, documentPage(i));
+            Size pageSize = new Size(
+                    Math.max(1, Math.round(fullPageSize.getWidth() * crop.width())),
+                    Math.max(1, Math.round(fullPageSize.getHeight() * crop.height())));
             if (pageSize.getWidth() > originalMaxWidthPageSize.getWidth()) {
                 originalMaxWidthPageSize = pageSize;
             }
@@ -146,6 +159,39 @@ class PdfFile {
     public SizeF getScaledPageSize(int pageIndex, float zoom) {
         SizeF size = getPageSize(pageIndex);
         return new SizeF(size.getWidth() * zoom, size.getHeight() * zoom);
+    }
+
+    /**
+     * Returns the normalized crop rectangle for a user page, or the full page
+     * (0,0,1,1) when no valid crop was supplied.
+     */
+    RectF getPageCropRect(int pageIndex) {
+        if (cropRects != null && pageIndex >= 0 && pageIndex < cropRects.length && cropRects[pageIndex] != null) {
+            return cropRects[pageIndex];
+        }
+        return new RectF(0f, 0f, 1f, 1f);
+    }
+
+    private RectF resolveCropRect(int pageIndex) {
+        if (requestedCropRects == null || pageIndex < 0 || pageIndex >= requestedCropRects.length) {
+            return new RectF(0f, 0f, 1f, 1f);
+        }
+        RectF requested = requestedCropRects[pageIndex];
+        if (requested == null) {
+            return new RectF(0f, 0f, 1f, 1f);
+        }
+        float left = clamp(requested.left, 0f, 1f);
+        float top = clamp(requested.top, 0f, 1f);
+        float right = clamp(requested.right, 0f, 1f);
+        float bottom = clamp(requested.bottom, 0f, 1f);
+        if (right - left < MIN_CROP_SIZE || bottom - top < MIN_CROP_SIZE) {
+            return new RectF(0f, 0f, 1f, 1f);
+        }
+        return new RectF(left, top, right, bottom);
+    }
+
+    private static float clamp(float value, float min, float max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     /**

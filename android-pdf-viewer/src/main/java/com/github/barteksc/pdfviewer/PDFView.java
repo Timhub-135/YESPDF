@@ -186,6 +186,14 @@ public class PDFView extends RelativeLayout {
     /** True if should scroll through pages vertically instead of horizontally */
     private boolean swipeVertical = true;
 
+    /**
+     * Optional normalized content crop rectangles, one per page.
+     * Each rectangle is expressed relative to the full page (0..1) and defines
+     * the part of the page that should be treated as the displayable page.
+     * When null, the full page is displayed.
+     */
+    private RectF[] pageCropRects;
+
     private boolean enableSwipe = true;
 
     private boolean doubletapEnabled = true;
@@ -1259,6 +1267,14 @@ public class PDFView extends RelativeLayout {
         this.fitEachPage = fitEachPage;
     }
 
+    private void setPageCropRects(RectF[] pageCropRects) {
+        this.pageCropRects = pageCropRects;
+    }
+
+    RectF[] getPageCropRects() {
+        return pageCropRects;
+    }
+
     public boolean isFitEachPage() {
         return fitEachPage;
     }
@@ -1392,6 +1408,8 @@ public class PDFView extends RelativeLayout {
         private boolean pageSnap = false;
 
         private boolean nightMode = false;
+
+        private RectF[] pageCropRects = null;
 
         private Configurator(DocumentSource documentSource) {
             this.documentSource = documentSource;
@@ -1527,6 +1545,16 @@ public class PDFView extends RelativeLayout {
             return this;
         }
 
+        /**
+         * Set normalized crop rectangles for each page (relative to the full page, 0..1).
+         * The crop is used both for layout (the cropped area is the page) and for rendering;
+         * it does not modify the PDF file. A null array or entry displays the full page.
+         */
+        public Configurator pageCropRects(RectF[] pageCropRects) {
+            this.pageCropRects = pageCropRects;
+            return this;
+        }
+
         public Configurator pageSnap(boolean pageSnap) {
             this.pageSnap = pageSnap;
             return this;
@@ -1578,6 +1606,7 @@ public class PDFView extends RelativeLayout {
             PDFView.this.setAutoSpacing(autoSpacing);
             PDFView.this.setPageFitPolicy(pageFitPolicy);
             PDFView.this.setFitEachPage(fitEachPage);
+            PDFView.this.setPageCropRects(pageCropRects);
             PDFView.this.setPageSnap(pageSnap);
             PDFView.this.setPageFling(pageFling);
 

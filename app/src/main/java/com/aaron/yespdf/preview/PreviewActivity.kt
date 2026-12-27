@@ -11,6 +11,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Bundle
 import android.view.*
@@ -29,6 +30,7 @@ import com.aaron.yespdf.common.bean.PDF
 import com.aaron.yespdf.common.event.RecentPDFEvent
 import com.aaron.yespdf.common.utils.AboutUtils
 import com.aaron.yespdf.common.utils.NotchUtils
+import com.aaron.yespdf.common.utils.PdfPageCropDetector
 import com.aaron.yespdf.common.utils.PdfUtils
 import com.aaron.yespdf.settings.SettingsActivity.Companion.start
 import com.blankj.utilcode.util.*
@@ -44,7 +46,10 @@ import io.reactivex.android.schedulers.AndroidSchedulers
 import io.reactivex.disposables.Disposable
 import io.reactivex.schedulers.Schedulers
 import kotlinx.android.synthetic.main.app_activity_preview.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.greenrobot.eventbus.EventBus
@@ -127,7 +132,7 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
                 this.curPage = this@PreviewActivity.curPage
                 this.progress = getPercent(curPage + 1, pageCount)
                 this.bookmark = GsonUtils.toJson(bookmarkMap.values)
-                this.scaleFactor = this@PreviewActivity.scaleFactor
+                this.scaleFactor = this@PreviewActivity.manualScaleFactor
                 DBHelper.updatePDF(this)
                 DataManager.updatePDFs()
             }
@@ -171,13 +176,17 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
     private var contentFragInterface: IContentFragInterface? = null
     private var bkFragInterface: IBkFragInterface? = null
     private var autoDisp: Disposable? = null // 自动滚动
+    private var cropJob: Job? = null // 「按页面宽度」的裁剪检测任务
+    private var cropKey: String? = null // 正在检测的文件标识（路径 + 密码）
+    private var pdfLoadToken = 0 // 用于忽略过期的异步加载结果
     private var isPause = false
     private var hideBar = false
     private val contentMap: MutableMap<Long, PdfDocument.Bookmark> = HashMap()
     private val bookmarkMap: MutableMap<Long, Bookmark> = HashMap()
     private val pageList: MutableList<Long> = ArrayList()
 
-    private var scaleFactor = 1.0f
+    private var scaleFactor = 1.0f // 当前实际应用到 PDFView 的缩放
+    private var manualScaleFactor = 1.0f // 「裁切」滑块保存的手动缩放，页面宽度模式不会覆盖它
     private var isScrollLevelTouchFinish = true
     private var previousPage = 0 // 记录 redo/undo的页码
     private var nextPage = 0
@@ -272,6 +281,10 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
 
     override fun onDestroy() {
         super.onDestroy()
+        // 取消尚未完成的裁剪检测，避免销毁后仍去加载 PDF
+        cropJob?.cancel()
+        cropJob = null
+        pdfLoadToken++
         EventBus.getDefault().unregister(this)
         app_pdfview.recycle()
     }
@@ -474,6 +487,13 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
         } else {
             app_tv_lock_landscape.setTextColor(Color.WHITE)
         }
+        if (Settings.pageWidthReading) {
+            app_tv_page_width.setTextColor(resources.getColor(R.color.app_color_accent))
+        } else {
+            app_tv_page_width.setTextColor(resources.getColor(R.color.base_white))
+        }
+        // 按页面宽度模式由程序自动裁切左右留白，手动裁切仅在关闭该模式时可用
+        app_tv_clip.visibility = if (Settings.pageWidthReading) View.GONE else View.VISIBLE
         // 目录书签侧滑页初始化
         val fm = supportFragmentManager
         val adapter: FragmentPagerAdapter = PagerAdapter(fm)
@@ -544,12 +564,21 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
     }
 
     private fun initScaleFactor() {
-        scaleFactor = pdf?.scaleFactor ?: 1.0f
+        manualScaleFactor = pdf?.scaleFactor ?: 1.0f
+        app_sb_scale.progress = ((manualScaleFactor - 1) * 100).roundToInt()
+        applyScaleFactor()
+    }
+
+    /**
+     * 按页面宽度模式要求正文贴合屏幕宽度，因此忽略「裁切」滑块保存的手动缩放；
+     * 手动缩放值仍然保留，关闭该模式后会恢复。避免裁切叠加导致页面被过度放大。
+     */
+    private fun applyScaleFactor() {
+        scaleFactor = if (Settings.pageWidthReading) 1.0f else manualScaleFactor
         app_pdfview.apply {
             scaleX = scaleFactor
             scaleY = scaleFactor
         }
-        app_sb_scale.progress = ((scaleFactor - 1) * 100).toInt()
     }
 
     private fun getData(savedInstanceState: Bundle?) {
@@ -726,6 +755,19 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
                 ScreenUtils.setPortrait(this)
             }
         }
+        app_tv_page_width.setOnClickListener {
+            val enabled = !Settings.pageWidthReading
+            Settings.pageWidthReading = enabled
+            app_tv_page_width.setTextColor(resources.getColor(
+                    if (enabled) R.color.app_color_accent else R.color.base_white))
+            app_tv_clip.visibility = if (enabled) View.GONE else View.VISIBLE
+            if (enabled) {
+                app_sb_scale.visibility = View.GONE
+            }
+            applyScaleFactor()
+            hideMore()
+            initPdf(uri, pdf)
+        }
         app_tv_export_image.setOnClickListener {
             hideMore()
             if (pdf != null) {
@@ -741,13 +783,21 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
         }
         app_tv_clip.setOnClickListener(object : OnClickListenerImpl() {
             override fun onViewClick(v: View?, interval: Long) {
+                if (Settings.pageWidthReading) {
+                    return
+                }
                 hideMore()
                 app_sb_scale.visibility = View.VISIBLE
             }
         })
         app_sb_scale.setOnSeekBarChangeListener(object : OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                scaleFactor = 1 + progress / 100f
+                // 仅响应用户拖动；也防止在页面宽度模式下被程序设置进度重新唤醒
+                if (Settings.pageWidthReading || !fromUser) {
+                    return
+                }
+                manualScaleFactor = 1 + progress / 100f
+                scaleFactor = manualScaleFactor
                 app_pdfview.apply {
                     scaleX = scaleFactor
                     scaleY = scaleFactor
@@ -999,7 +1049,7 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
                 app_sb_progress.progress = curPage
                 app_tv_pageinfo.text = (curPage + 1).toString() + " / " + pageCount
                 toolbar?.post { toolbar?.title = pdf.name }
-                configurator = app_pdfview.fromFile(File(pdf.path)).defaultPage(curPage)
+                configurator = app_pdfview.fromFile(File(pdf.path))
             }
             else -> {
                 UiManager.showCenterShort(R.string.app_file_is_empty)
@@ -1010,7 +1060,52 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
         if (password != null) {
             configurator = configurator.password(password)
         }
-        configurator.disableLongpress()
+        val path = pdf?.path
+        val key = path + "\u0000" + (password ?: "")
+        if (Settings.pageWidthReading && path != null
+                && cropJob?.isActive == true && key == cropKey) {
+            // 同一文件的检测仍在进行（如启动时 onCreate 与生命周期回调各触发一次 initPdf），
+            // 直接复用；检测结束后 loadPdf 会按当时的设置与页码加载，不会重复渲染
+            return
+        }
+        // 取消上一次尚未完成的裁剪检测，并让过期结果失效
+        cropJob?.cancel()
+        cropJob = null
+        cropKey = null
+        pdfLoadToken++
+        if (!Settings.pageWidthReading || path == null) {
+            loadPdf(configurator, null)
+            return
+        }
+        val token = pdfLoadToken
+        cropKey = key
+        cropJob = launch {
+            val crops = try {
+                withContext(Dispatchers.IO) {
+                    // 检测可能较慢，使用 Application Context 避免长时间持有 Activity
+                    PdfPageCropDetector.detect(this@PreviewActivity.applicationContext, path, password)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LogUtils.e("page width crop detect failed: ${e.message}")
+                null
+            }
+            // 检测期间可能已切换模式/重新加载/退出页面，此时丢弃过期结果
+            if (!isActive || token != pdfLoadToken) {
+                return@launch
+            }
+            loadPdf(configurator, crops)
+        }
+    }
+
+    /**
+     * 按当前设置加载 PDF。crops 仅当「按页面宽度」开启且检测成功时才传给 PDFView，
+     * 否则按原样加载整页，保证检测失败或取消时阅读不受影响。
+     */
+    private fun loadPdf(configurator: Configurator, crops: Array<RectF>?) {
+        var c = configurator.defaultPage(curPage)
+                .disableLongpress()
                 .swipeHorizontal(Settings.swipeHorizontal)
                 .nightMode(isNightMode.value == true)
                 .pageFling(Settings.swipeHorizontal)
@@ -1053,7 +1148,10 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
                     if (judgeAutoScrollPause()) return@onTap true
                     judgeFlipPage(event)
                 }
-                .load()
+        if (Settings.pageWidthReading && crops != null && crops.isNotEmpty()) {
+            c = c.pageCropRects(crops)
+        }
+        c.load()
     }
 
     private fun initBgSize() {
