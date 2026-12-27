@@ -1,12 +1,18 @@
 // Top-level build file where you can add configuration options common to all sub-projects/modules.
 apply from: "config.gradle"
 
+// jcenter() and dl.bintray.com are gone. Legacy jcenter-only artifacts (com.aaron:base,
+// com.tencent.sonic, okdownload, gradle-bintray-plugin, ...) are resolved from mirror
+// repositories instead. The same repository list is used for buildscript and project
+// dependencies so plugin and library resolution behave identically.
 buildscript {
     ext.kotlin_version = '1.3.61'
     repositories {
         google()
-        jcenter()
-        maven { url 'https://dl.bintray.com/umsdk/release' }
+        mavenCentral()
+        maven { url 'https://repo.huaweicloud.com/repository/maven/' }
+        maven { url 'https://maven.aliyun.com/repository/jcenter' }
+        maven { url 'https://jitpack.io' }
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:3.4.1'
@@ -29,9 +35,32 @@ buildscript {
 allprojects {
     repositories {
         google()
-        jcenter()
-        maven { url "https://jitpack.io" }
-        maven { url 'https://dl.bintray.com/umsdk/release' }
+        mavenCentral()
+        maven { url 'https://repo.huaweicloud.com/repository/maven/' }
+        maven { url 'https://maven.aliyun.com/repository/jcenter' }
+        maven { url 'https://jitpack.io' }
+    }
+
+    // android-pdf-viewer declares "androidx.core:core-ktx:+" (unpinned). Letting Gradle
+    // pick the newest release pulls an AndroidX that needs a much newer compileSdk than
+    // 29, so pin it to the same version the app already uses.
+    configurations.all {
+        resolutionStrategy.eachDependency { details ->
+            if (details.requested.group == 'androidx.core' && details.requested.name == 'core-ktx') {
+                details.useVersion '1.3.0'
+            }
+        }
+    }
+}
+
+// Both modules build against SDK 29; use the matching build-tools explicitly. AGP 3.4.1
+// would otherwise default to build-tools 28.0.3.
+subprojects {
+    plugins.withId('com.android.application') {
+        android.buildToolsVersion '29.0.3'
+    }
+    plugins.withId('com.android.library') {
+        android.buildToolsVersion '29.0.3'
     }
 }
 

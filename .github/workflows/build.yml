@@ -1,0 +1,108 @@
+name: Android CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: assembleDebug (JDK 8 / Android API 29)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Throwaway key used only to sign the CI debug APK; never reused for a release.
+      CI_KEYSTORE_PASSWORD: ci-keystore-pass
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The newest Android command-line tools require a modern JDK, while Gradle 5.4.1
+      # and AGP 3.4.1 require JDK 8. Use JDK 17 only to drive sdkmanager.
+      - name: Set up JDK 17 for Android SDK tools
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK tools
+        uses: android-actions/setup-android@v4.0.4
+
+      - name: Install Android platform 29 and build-tools
+        run: |
+          sdkmanager --install \
+            "platforms;android-29" \
+            "build-tools;29.0.3" \
+            "build-tools;28.0.3" \
+            "platform-tools"
+          yes | sdkmanager --licenses > /dev/null || true
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "Android SDK root: $SDK_DIR"
+          ls "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
+
+      - name: Set up JDK 8 for Gradle
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Generate throwaway CI keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/ci-release.keystore" \
+            -storetype JKS \
+            -alias ci \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$CI_KEYSTORE_PASSWORD" \
+            -keypass "$CI_KEYSTORE_PASSWORD" \
+            -dname "CN=YESPDF CI, OU=CI, O=YESPDF, C=CN"
+          ls -l "$RUNNER_TEMP/ci-release.keystore"
+
+      # app/build.gradle (signingConfigs) and android-pdf-viewer/bintray.gradle both read
+      # local.properties unconditionally, so provide SDK path + signing + dummy bintray
+      # values before Gradle configures the modules.
+      - name: Write local.properties
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          cat > local.properties <<EOF
+          sdk.dir=${SDK_DIR}
+          STORE_FILE_NAME=${RUNNER_TEMP}/ci-release.keystore
+          KEYSTORE_PASSWORD=${CI_KEYSTORE_PASSWORD}
+          STORE_ALIAS=ci
+          KEY_PASSWORD=${CI_KEYSTORE_PASSWORD}
+          bintray.user=ci
+          bintray.apikey=ci
+          EOF
+          sed -e 's/^bintray.apikey=.*/bintray.apikey=<redacted>/' local.properties
+
+      - name: Cache Gradle wrapper and caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', '**/*.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Build debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: yespdf-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
