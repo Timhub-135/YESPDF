@@ -49,6 +49,7 @@ import kotlinx.android.synthetic.main.app_activity_preview.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,7 +97,8 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
                 }
             })
 
-            initPdf(uri, pdf)
+            // 这里不再调用 initPdf：首次订阅回调发生在 onStart，会与 initView 末尾的加载重复。
+            // 夜间模式切换后的重新加载由 nightModeBtn 的点击事件负责。
 
             val textColor = if (it) R.color.base_black else R.color.base_white
             val bg = if (it) R.drawable.app_shape_bg_scale_view_white else R.drawable.app_shape_bg_scale_view_black
@@ -178,7 +180,7 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
     private var autoDisp: Disposable? = null // 自动滚动
     private var cropJob: Job? = null // 「按页面宽度」的裁剪检测任务
     private var cropKey: String? = null // 正在检测的文件标识（路径 + 密码）
-    private var pdfLoadToken = 0 // 用于忽略过期的异步加载结果
+    private var cropToken = 0 // 裁剪检测任务代数，用于忽略过期检测结果
     private var isPause = false
     private var hideBar = false
     private val contentMap: MutableMap<Long, PdfDocument.Bookmark> = HashMap()
@@ -282,9 +284,7 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
     override fun onDestroy() {
         super.onDestroy()
         // 取消尚未完成的裁剪检测，避免销毁后仍去加载 PDF
-        cropJob?.cancel()
-        cropJob = null
-        pdfLoadToken++
+        cancelCropDetection()
         EventBus.getDefault().unregister(this)
         app_pdfview.recycle()
     }
@@ -859,6 +859,8 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
                 resources.getDrawable(R.drawable.app_shape_circle_white_alpha)
             } else resources.getDrawable(R.drawable.app_shape_circle_black_alpha)
             isNightMode.value = it.isSelected
+            // 夜间模式切换需要重新加载 PDF；首次订阅回调不再加载，避免启动时重复加载
+            initPdf(uri, pdf)
         }
         sbScrollLevel.setOnSeekBarChangeListener(object : OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -1061,29 +1063,62 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
             configurator = configurator.password(password)
         }
         val path = pdf?.path
-        val key = path + "\u0000" + (password ?: "")
-        if (Settings.pageWidthReading && path != null
-                && cropJob?.isActive == true && key == cropKey) {
-            // 同一文件的检测仍在进行（如启动时 onCreate 与生命周期回调各触发一次 initPdf），
-            // 直接复用；检测结束后 loadPdf 会按当时的设置与页码加载，不会重复渲染
-            return
-        }
-        // 取消上一次尚未完成的裁剪检测，并让过期结果失效
-        cropJob?.cancel()
-        cropJob = null
-        cropKey = null
-        pdfLoadToken++
         if (!Settings.pageWidthReading || path == null) {
+            // 关闭按页面宽度模式时取消仍在进行的检测，避免旧结果稍后触发重新加载
+            cancelCropDetection()
             loadPdf(configurator, null)
             return
         }
-        val token = pdfLoadToken
+        // 先同步查缓存（只做内存/小文件读取，不扫描页面）：命中就立即带裁剪加载
+        val cachedCrops = try {
+            PdfPageCropDetector.getCached(applicationContext, path, password)
+        } catch (e: Exception) {
+            LogUtils.e("page width crop cache read failed: ${e.message}")
+            null
+        }
+        if (cachedCrops != null) {
+            // 已有检测结果（可能刚由后台检测写入）：取消仍在跑的检测，直接带裁剪加载
+            cancelCropDetection()
+            loadPdf(configurator, cachedCrops)
+            return
+        }
+        // 缓存未命中：先立刻按整页显示，不阻塞打开；随后后台检测，完成后通过 initPdf 重新加载应用裁剪
+        loadPdf(configurator, null)
+        val key = path + "\u0000" + (password ?: "")
+        if (cropJob?.isActive == true && cropKey == key) {
+            // 同一文件的检测仍在进行，复用即可，避免重复扫描
+            return
+        }
+        startCropDetection(key, path, password)
+    }
+
+    /**
+     * 取消正在进行的裁剪检测，并让旧检测结果失效。
+     */
+    private fun cancelCropDetection() {
+        cropJob?.cancel()
+        cropJob = null
+        cropKey = null
+        cropToken++
+    }
+
+    /**
+     * 后台检测左右留白并写入检测器缓存；成功后通过 initPdf（缓存命中）重新加载以应用裁剪。
+     * 先延迟一小段时间再扫描，让刚发出的首屏加载/渲染先占用资源，避免一打开就卡顿；
+     * 检测失败（null）时保持已经显示的整页，不重新加载。
+     */
+    private fun startCropDetection(key: String, path: String, detectPassword: String?) {
+        cancelCropDetection()
         cropKey = key
+        cropToken++
+        val token = cropToken
         cropJob = launch {
+            // 给首屏一点时间：缓存未命中时首屏已按整页显示，这里不急着抢 CPU/PDFium
+            delay(CROP_DETECT_DELAY_MS)
             val crops = try {
                 withContext(Dispatchers.IO) {
                     // 检测可能较慢，使用 Application Context 避免长时间持有 Activity
-                    PdfPageCropDetector.detect(this@PreviewActivity.applicationContext, path, password)
+                    PdfPageCropDetector.detect(this@PreviewActivity.applicationContext, path, detectPassword)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1091,11 +1126,17 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
                 LogUtils.e("page width crop detect failed: ${e.message}")
                 null
             }
-            // 检测期间可能已切换模式/重新加载/退出页面，此时丢弃过期结果
-            if (!isActive || token != pdfLoadToken) {
+            // 检测期间可能已切换模式/文件/密码/退出页面，此时丢弃过期结果
+            if (!isActive || token != cropToken) {
                 return@launch
             }
-            loadPdf(configurator, crops)
+            // 先清理自身状态，随后 initPdf 才不会把这次检测当成仍在进行
+            cropJob = null
+            cropKey = null
+            // 检测结果已进入缓存，重新加载即可应用裁剪；失败则维持整页显示
+            if (crops != null && Settings.pageWidthReading) {
+                initPdf(uri, pdf)
+            }
         }
     }
 
@@ -1480,6 +1521,7 @@ class PreviewActivity : CommonActivity(), IActivityInterface, View.OnClickListen
         private const val REQUEST_CODE_SETTINGS = 101
         private const val OFFSET_Y = -0.5f // 自动滚动的偏离值
         private const val ANIM_DURATION = 250L
+        private const val CROP_DETECT_DELAY_MS = 250L // 首屏加载后稍等再开始后台裁剪扫描
         private const val SCALE_VIEW_ITEM_ANIM_DURATION = 150L
         private val SCALE_VIEW_ITEM_TRANS_VALUE = ConvertUtils.dp2px(12f).toFloat()
         /**

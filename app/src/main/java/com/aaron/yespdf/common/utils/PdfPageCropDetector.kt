@@ -8,9 +8,17 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.shockwave.pdfium.PdfDocument
 import com.shockwave.pdfium.PdfiumCore
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Arrays
 import java.util.LinkedHashMap
+import java.util.zip.CRC32
 
 /**
  * Detects the horizontal content area of every page of a PDF file.
@@ -29,9 +37,16 @@ import java.util.LinkedHashMap
  * page cannot be rendered. A complete failure to open or read the document
  * returns null so the caller can fall back to normal rendering.
  *
- * Results are cached in memory per absolute path + file size + modification
- * time + password. [detect] is a blocking, thread-safe call: invoke it from a
- * background thread and do not call it from the main thread.
+ * Results are cached in memory and in a small persistent disk cache under
+ * `context.cacheDir/page_crops`. Both caches are keyed by absolute path + file
+ * size + modification time + password fingerprint (SHA-256); the disk cache
+ * identity additionally includes a cache/algorithm version. Only successful
+ * detections are stored. The caches are best effort: a cache miss or an I/O
+ * error never changes the detection result.
+ *
+ * [detect] is blocking only on a cache miss; it is thread-safe and should be
+ * called off the main thread. [getCached] is a cache-only peek that never opens
+ * or renders pages and is safe to call from the main thread.
  */
 object PdfPageCropDetector {
 
@@ -89,7 +104,7 @@ object PdfPageCropDetector {
      */
     private const val EDGE_TOUCH_COLUMNS = 1
 
-    // --- cache --------------------------------------------------------------
+    // --- in-memory cache ----------------------------------------------------
     private const val CACHE_MAX_ENTRIES = 8
     private val cacheLock = Any()
     private val detectLock = Any()
@@ -97,6 +112,51 @@ object PdfPageCropDetector {
     private val cache = LinkedHashMap<CacheKey, Array<RectF>>(16, 0.75f, true)
     private val HEX_DIGITS = "0123456789abcdef".toCharArray()
 
+    // --- persistent disk cache ----------------------------------------------
+    // Directory: context.cacheDir/page_crops
+    // File name: <sha256(identity)>.crops
+    // File layout (big-endian):
+    //   "YESPCROP" (8 bytes) | int version | int pageCount |
+    //   pageCount * (float left, float top, float right, float bottom) |
+    //   int CRC32 over all preceding bytes.
+    // Identity = cache version + absolute path + size + mtime +
+    //            SHA-256(password) (or a hash-code fallback).
+    /**
+     * Bump this when the on-disk layout or the detection algorithm changes.
+     * It is part of the cache-file identity and is also written into every
+     * file, so files from an older version are never read as current data.
+     */
+    private const val CACHE_VERSION = 1
+    private const val CACHE_DIR_NAME = "page_crops"
+    private const val CACHE_FILE_SUFFIX = ".crops"
+    private const val TEMP_FILE_SUFFIX = ".tmp"
+    private const val CACHE_MAGIC_SIZE = 8
+    private val CACHE_MAGIC = "YESPCROP".toByteArray(Charsets.US_ASCII)
+    /** magic (8) + format version (4) + page count (4). */
+    private const val CACHE_HEADER_BYTES = CACHE_MAGIC_SIZE + 4 + 4
+    /** left, top, right, bottom as IEEE-754 floats per page. */
+    private const val CACHE_RECORD_BYTES = 16
+    private const val CACHE_CRC_BYTES = 4
+    /**
+     * Upper bound for persisted page counts (and therefore for the cache-file
+     * size). This keeps [getCached] a genuinely small read on the main thread;
+     * larger results are still kept in the in-memory cache of this process.
+     */
+    private const val MAX_CACHED_PAGES = 8192
+    private const val MAX_CACHE_FILE_BYTES =
+            CACHE_HEADER_BYTES + MAX_CACHED_PAGES * CACHE_RECORD_BYTES + CACHE_CRC_BYTES
+    /** Float slack used when validating cached rectangles against the contract. */
+    private const val CACHE_RECT_EPSILON = 0.002f
+    /** Best-effort total size / entry budget for the disk cache. */
+    private const val DISK_CACHE_MAX_BYTES = 2L * 1024L * 1024L
+    private const val DISK_CACHE_MAX_FILES = 64
+    /** Age after which an orphaned temp file from a crashed write is removed. */
+    private const val TEMP_FILE_MAX_AGE_MS = 60L * 60L * 1000L
+
+    /**
+     * Cache identity. The password is represented only by its SHA-256
+     * fingerprint (or a hash-code fallback if SHA-256 were unavailable).
+     */
     private data class CacheKey(
             val path: String,
             val fileSize: Long,
@@ -113,8 +173,10 @@ object PdfPageCropDetector {
      *         Individual blank / noisy / failed pages are represented by the
      *         full-page rectangle `RectF(0f, 0f, 1f, 1f)`.
      *
-     * This method never throws. It blocks while rendering, so call it off the
-     * main thread. It is safe for concurrent callers; results are cached.
+     * This method never throws. It blocks while rendering only on a cache miss;
+     * cached results (memory or disk) are returned immediately. Call it off the
+     * main thread. It is safe for concurrent callers; successful results are
+     * cached in memory and persisted. Use [getCached] for a cache-only peek.
      */
     fun detect(context: Context, path: String, password: String?): Array<RectF>? {
         try {
@@ -130,23 +192,74 @@ object PdfPageCropDetector {
                     passwordFingerprint(password)
             )
 
-            val cached = getCached(key)
-            if (cached != null) return cached
+            // Cache-only checks first: memory, then the persistent disk cache.
+            // A hit on either one never opens or renders the PDF.
+            val memoryHit = getMemoryCached(key)
+            if (memoryHit != null) return memoryHit
+            val diskHit = readDiskCache(context, key)
+            if (diskHit != null) {
+                putMemoryCached(key, diskHit)
+                return copyRects(diskHit)
+            }
 
             // Serialize actual detection: concurrent callers for the same file
             // then share the cached result instead of rendering it twice.
             synchronized(detectLock) {
-                val cachedAgain = getCached(key)
-                if (cachedAgain != null) return cachedAgain
+                val memoryAgain = getMemoryCached(key)
+                if (memoryAgain != null) return memoryAgain
+                val diskAgain = readDiskCache(context, key)
+                if (diskAgain != null) {
+                    putMemoryCached(key, diskAgain)
+                    return copyRects(diskAgain)
+                }
 
                 val result = detectDocument(context, file, password)
                 if (result == null) return null
 
-                putCached(key, result)
+                putMemoryCached(key, result)
+                // Persistence is best effort and must never fail the caller.
+                writeDiskCache(context, key, result)
                 return copyRects(result)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Page margin detection failed", t)
+            return null
+        }
+    }
+
+    /**
+     * Cache-only lookup for a result previously produced by [detect].
+     *
+     * Checks the in-memory cache first and then the persistent disk cache. It
+     * never opens the PDF with PDFium, never renders or scans pages, creates no
+     * directories and writes no files. The only I/O is stat-ing the source PDF
+     * and reading one bounded cache file, so it is safe to call on the main
+     * thread for an instant-hit load. A disk hit is also promoted into the
+     * in-memory cache.
+     *
+     * @return a private copy of the cached per-page crops, or null on a miss,
+     *         when the source file is absent, or on any error. It never triggers
+     *         detection; a miss simply means the caller has to call [detect].
+     */
+    fun getCached(context: Context, path: String, password: String?): Array<RectF>? {
+        try {
+            if (path.isEmpty()) return null
+            val file = File(path)
+            if (!file.exists() || !file.isFile) return null
+
+            val key = CacheKey(
+                    file.absolutePath,
+                    file.length(),
+                    file.lastModified(),
+                    passwordFingerprint(password)
+            )
+            val memoryHit = getMemoryCached(key)
+            if (memoryHit != null) return memoryHit
+
+            val diskHit = readDiskCache(context, key) ?: return null
+            putMemoryCached(key, diskHit)
+            return copyRects(diskHit)
+        } catch (t: Throwable) {
             return null
         }
     }
@@ -499,7 +612,9 @@ object PdfPageCropDetector {
         return sum.toFloat() / pairs.toFloat()
     }
 
-    private fun getCached(key: CacheKey): Array<RectF>? {
+    // --- memory cache -------------------------------------------------------
+
+    private fun getMemoryCached(key: CacheKey): Array<RectF>? {
         synchronized(cacheLock) {
             val hit = cache[key]
             if (hit != null) return copyRects(hit)
@@ -507,7 +622,7 @@ object PdfPageCropDetector {
         return null
     }
 
-    private fun putCached(key: CacheKey, crops: Array<RectF>) {
+    private fun putMemoryCached(key: CacheKey, crops: Array<RectF>) {
         synchronized(cacheLock) {
             cache[key] = copyRects(crops)
             while (cache.size > CACHE_MAX_ENTRIES) {
@@ -519,15 +634,310 @@ object PdfPageCropDetector {
         }
     }
 
+    // --- disk cache ---------------------------------------------------------
+
     /**
-     * Passwords are only retained as a SHA-256 fingerprint in the cache key.
+     * Cache directory, optionally creating it. [getCached] passes create=false
+     * so a lookup never writes to the file system.
+     */
+    private fun cacheDirectory(context: Context, create: Boolean): File? {
+        return try {
+            val appContext = context.applicationContext ?: context
+            val base: File = appContext.cacheDir ?: return null
+            val directory = File(base, CACHE_DIR_NAME)
+            if (create && !directory.exists()) directory.mkdirs()
+            if (!directory.isDirectory) return null
+            directory
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Cache file name: SHA-256 over cache version + identity fields. Neither the
+     * path nor the password appears in the name in clear text.
+     */
+    private fun diskCacheFileName(key: CacheKey): String? {
+        val identity = StringBuilder()
+                .append(CACHE_VERSION)
+                .append('\u0000')
+                .append(key.path)
+                .append('\u0000')
+                .append(key.fileSize)
+                .append('\u0000')
+                .append(key.lastModified)
+                .append('\u0000')
+                .append(key.passwordFingerprint)
+                .toString()
+        val hash = sha256HexOrNull(identity) ?: return null
+        return hash + CACHE_FILE_SUFFIX
+    }
+
+    /** Reads and strictly validates a disk-cache entry; null on any miss/error. */
+    private fun readDiskCache(context: Context, key: CacheKey): Array<RectF>? {
+        return try {
+            val directory = cacheDirectory(context, create = false) ?: return null
+            val fileName = diskCacheFileName(key) ?: return null
+            val file = File(directory, fileName)
+            if (!file.isFile) return null
+            val data = readBoundedBytes(file, MAX_CACHE_FILE_BYTES) ?: return null
+            decodeCache(data)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Persists a successful result. Best effort only: failures are ignored and
+     * never affect detect(). Results larger than [MAX_CACHED_PAGES] stay in the
+     * memory cache only.
+     */
+    private fun writeDiskCache(context: Context, key: CacheKey, crops: Array<RectF>) {
+        try {
+            if (crops.isEmpty() || crops.size > MAX_CACHED_PAGES) return
+            val bytes = encodeCache(crops) ?: return
+            val directory = cacheDirectory(context, create = true) ?: return
+            val fileName = diskCacheFileName(key) ?: return
+            val target = File(directory, fileName)
+            val temp = File(directory, fileName + TEMP_FILE_SUFFIX)
+
+            var opened: FileOutputStream? = null
+            var written = false
+            try {
+                val stream = FileOutputStream(temp)
+                opened = stream
+                stream.write(bytes)
+                stream.flush()
+                written = true
+            } catch (t: Throwable) {
+                // Fall through and clean up the temp file below.
+            } finally {
+                val stream = opened
+                if (stream != null) {
+                    try {
+                        stream.close()
+                    } catch (t: Throwable) {
+                        // Ignore close failures on a best-effort cache write.
+                    }
+                }
+            }
+            if (!written) {
+                temp.delete()
+                return
+            }
+
+            // Rename is atomic on Android when source and target share the same
+            // directory, so readers only ever see a complete old or new file.
+            var renamed = temp.renameTo(target)
+            if (!renamed && target.exists() && target.delete()) {
+                // Some file systems refuse to replace an existing target:
+                // retry after removing the stale entry.
+                renamed = temp.renameTo(target)
+            }
+            if (!renamed) {
+                temp.delete()
+                return
+            }
+            pruneDiskCache(directory)
+        } catch (t: Throwable) {
+            // The cache is an optimization; never let it affect the caller.
+        }
+    }
+
+    /**
+     * Keeps the disk cache within [DISK_CACHE_MAX_BYTES] / [DISK_CACHE_MAX_FILES]
+     * by deleting the least recently written files, and removes old temp files.
+     * Only called from the background detection path.
+     */
+    private fun pruneDiskCache(directory: File) {
+        try {
+            val files = directory.listFiles() ?: return
+            val now = System.currentTimeMillis()
+            var totalBytes = 0L
+            val cacheFiles = ArrayList<File>()
+            for (file in files) {
+                if (!file.isFile) continue
+                val name = file.name
+                if (name.endsWith(CACHE_FILE_SUFFIX)) {
+                    cacheFiles.add(file)
+                    totalBytes += file.length()
+                } else if (name.endsWith(TEMP_FILE_SUFFIX)) {
+                    if (now - file.lastModified() > TEMP_FILE_MAX_AGE_MS) file.delete()
+                }
+            }
+            if (cacheFiles.size <= DISK_CACHE_MAX_FILES && totalBytes <= DISK_CACHE_MAX_BYTES) return
+
+            val oldestFirst = cacheFiles.sortedBy { it.lastModified() }
+            var remaining = cacheFiles.size
+            for (file in oldestFirst) {
+                if (remaining <= DISK_CACHE_MAX_FILES && totalBytes <= DISK_CACHE_MAX_BYTES) break
+                val size = file.length()
+                if (file.delete()) {
+                    totalBytes -= size
+                    remaining--
+                }
+            }
+        } catch (t: Throwable) {
+            // Best effort only.
+        }
+    }
+
+    /**
+     * Serializes the per-page crops into the versioned binary format described
+     * at the cache constants. Returns null when there is nothing valid to write.
+     */
+    private fun encodeCache(crops: Array<RectF>): ByteArray? {
+        if (crops.isEmpty() || crops.size > MAX_CACHED_PAGES) return null
+        return try {
+            for (index in crops.indices) {
+                val rect = crops[index]
+                if (!isValidCachedRect(rect.left, rect.top, rect.right, rect.bottom)) return null
+            }
+            val payloadBuffer = ByteArrayOutputStream(CACHE_HEADER_BYTES + crops.size * CACHE_RECORD_BYTES)
+            val output = DataOutputStream(payloadBuffer)
+            output.write(CACHE_MAGIC)
+            output.writeInt(CACHE_VERSION)
+            output.writeInt(crops.size)
+            for (index in crops.indices) {
+                val rect = crops[index]
+                output.writeFloat(rect.left)
+                output.writeFloat(rect.top)
+                output.writeFloat(rect.right)
+                output.writeFloat(rect.bottom)
+            }
+            output.flush()
+            val payload = payloadBuffer.toByteArray()
+            val crc = CRC32()
+            crc.update(payload)
+            val value = crc.value.toInt()
+            val result = ByteArray(payload.size + CACHE_CRC_BYTES)
+            System.arraycopy(payload, 0, result, 0, payload.size)
+            result[payload.size] = (value ushr 24).toByte()
+            result[payload.size + 1] = (value ushr 16).toByte()
+            result[payload.size + 2] = (value ushr 8).toByte()
+            result[payload.size + 3] = value.toByte()
+            result
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Strict parser: verifies the CRC, magic, format version, exact file size and
+     * every rectangle before returning anything. Any mismatch returns null.
+     */
+    private fun decodeCache(data: ByteArray): Array<RectF>? {
+        if (data.size < CACHE_HEADER_BYTES + CACHE_CRC_BYTES) return null
+        return try {
+            val storedCrc = readIntBigEndian(data, data.size - CACHE_CRC_BYTES)
+            val crc = CRC32()
+            crc.update(data, 0, data.size - CACHE_CRC_BYTES)
+            if (storedCrc != crc.value.toInt()) return null
+
+            val input = DataInputStream(ByteArrayInputStream(data))
+            val magic = ByteArray(CACHE_MAGIC_SIZE)
+            input.readFully(magic)
+            if (!Arrays.equals(magic, CACHE_MAGIC)) return null
+            if (input.readInt() != CACHE_VERSION) return null
+            val pageCount = input.readInt()
+            if (pageCount <= 0 || pageCount > MAX_CACHED_PAGES) return null
+            val expectedSize = CACHE_HEADER_BYTES + pageCount * CACHE_RECORD_BYTES + CACHE_CRC_BYTES
+            if (data.size != expectedSize) return null
+
+            val rects = ArrayList<RectF>(pageCount)
+            var index = 0
+            while (index < pageCount) {
+                val left = input.readFloat()
+                val top = input.readFloat()
+                val right = input.readFloat()
+                val bottom = input.readFloat()
+                if (!isValidCachedRect(left, top, right, bottom)) return null
+                rects.add(RectF(left, top, right, bottom))
+                index++
+            }
+            // Consume (and re-check) the CRC trailer; total size was validated,
+            // so there can be no trailing bytes.
+            if (input.readInt() != storedCrc) return null
+            rects.toTypedArray()
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun readIntBigEndian(data: ByteArray, offset: Int): Int {
+        return ((data[offset].toInt() and 0xFF) shl 24) or
+                ((data[offset + 1].toInt() and 0xFF) shl 16) or
+                ((data[offset + 2].toInt() and 0xFF) shl 8) or
+                (data[offset + 3].toInt() and 0xFF)
+    }
+
+    /**
+     * Enforces the detector's output contract on cached values: finite floats,
+     * full page height, left/right crop within [0,1] and at least half a page.
+     */
+    private fun isValidCachedRect(left: Float, top: Float, right: Float, bottom: Float): Boolean {
+        if (left.isNaN() || left.isInfinite() || top.isNaN() || top.isInfinite() ||
+                right.isNaN() || right.isInfinite() || bottom.isNaN() || bottom.isInfinite()) {
+            return false
+        }
+        // This format version only stores horizontal (left/right) crops.
+        if (top != 0f || bottom != 1f) return false
+        if (left < 0f || left > 0.5f + CACHE_RECT_EPSILON) return false
+        if (right < 0.5f - CACHE_RECT_EPSILON || right > 1f) return false
+        val width = right - left
+        return width >= MIN_CROP_WIDTH - CACHE_RECT_EPSILON && width <= 1f + CACHE_RECT_EPSILON
+    }
+
+    /**
+     * Reads a whole file only if its length is in (0, maxBytes]. Also rejects a
+     * file whose length grew between stat and read. Returns null on any problem.
+     */
+    private fun readBoundedBytes(file: File, maxBytes: Int): ByteArray? {
+        var opened: FileInputStream? = null
+        return try {
+            val length = file.length()
+            if (length <= 0L || length > maxBytes.toLong()) return null
+            val buffer = ByteArray(length.toInt())
+            val input = FileInputStream(file)
+            opened = input
+            var offset = 0
+            while (offset < buffer.size) {
+                val count = input.read(buffer, offset, buffer.size - offset)
+                if (count < 0) return null
+                offset += count
+            }
+            // Reject a file that grew after its length was sampled.
+            if (input.read() != -1) return null
+            buffer
+        } catch (t: Throwable) {
+            null
+        } finally {
+            val stream = opened
+            if (stream != null) {
+                try {
+                    stream.close()
+                } catch (t: Throwable) {
+                    // Ignore close failures on a read-only cache file.
+                }
+            }
+        }
+    }
+
+    /**
+     * Passwords are only retained as a SHA-256 fingerprint in the cache keys and
+     * cache-file identity; plaintext passwords are never stored.
      * (A null / empty password means "no password".)
      */
     private fun passwordFingerprint(password: String?): String {
         if (password.isNullOrEmpty()) return ""
+        // SHA-256 always exists on Android; keep a stable fallback anyway.
+        return sha256HexOrNull(password) ?: password.hashCode().toString()
+    }
+
+    private fun sha256HexOrNull(text: String): String? {
         return try {
             val digest = MessageDigest.getInstance("SHA-256")
-                    .digest(password.toByteArray(Charsets.UTF_8))
+                    .digest(text.toByteArray(Charsets.UTF_8))
             val builder = StringBuilder(digest.size * 2)
             for (b in digest) {
                 val value = b.toInt() and 0xFF
@@ -536,8 +946,7 @@ object PdfPageCropDetector {
             }
             builder.toString()
         } catch (t: Throwable) {
-            // SHA-256 always exists on Android; keep a stable fallback anyway.
-            password.hashCode().toString()
+            null
         }
     }
 
