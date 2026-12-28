@@ -1,0 +1,199 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build signed release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The newest Android command-line tools require a modern JDK, while Gradle 5.4.1
+      # and AGP 3.4.1 require JDK 8. Use JDK 17 only to drive sdkmanager.
+      - name: Set up JDK 17 for Android SDK tools
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK tools
+        uses: android-actions/setup-android@v4.0.4
+
+      - name: Install Android platform 29 and build-tools
+        run: |
+          sdkmanager --install \
+            "platforms;android-29" \
+            "build-tools;29.0.3" \
+            "build-tools;28.0.3" \
+            "platform-tools"
+          yes | sdkmanager --licenses > /dev/null || true
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "Android SDK root: $SDK_DIR"
+          ls "$SDK_DIR/platforms" "$SDK_DIR/build-tools"
+
+      - name: Set up JDK 8 for Gradle
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Decode and validate release keystore
+        env:
+          YESPDF_KEYSTORE_B64: ${{ secrets.YESPDF_KEYSTORE_B64 }}
+          YESPDF_STORE_PASSWORD: ${{ secrets.YESPDF_STORE_PASSWORD }}
+          YESPDF_KEY_ALIAS: ${{ secrets.YESPDF_KEY_ALIAS }}
+          YESPDF_KEY_PASSWORD: ${{ secrets.YESPDF_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=""
+          if [ -z "${YESPDF_KEYSTORE_B64:-}" ]; then missing="$missing YESPDF_KEYSTORE_B64"; fi
+          if [ -z "${YESPDF_STORE_PASSWORD:-}" ]; then missing="$missing YESPDF_STORE_PASSWORD"; fi
+          if [ -z "${YESPDF_KEY_ALIAS:-}" ]; then missing="$missing YESPDF_KEY_ALIAS"; fi
+          if [ -z "${YESPDF_KEY_PASSWORD:-}" ]; then missing="$missing YESPDF_KEY_PASSWORD"; fi
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing"
+            exit 1
+          fi
+          printf '%s' "$YESPDF_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/yespdf-release.jks"
+          chmod 600 "$RUNNER_TEMP/yespdf-release.jks"
+          test -s "$RUNNER_TEMP/yespdf-release.jks"
+          keytool -list -keystore "$RUNNER_TEMP/yespdf-release.jks" \
+            -storepass "$YESPDF_STORE_PASSWORD" -alias "$YESPDF_KEY_ALIAS" > /dev/null
+          echo "Release keystore validated for alias ${YESPDF_KEY_ALIAS}."
+
+      # Both app/build.gradle and android-pdf-viewer/bintray.gradle read local.properties
+      # unconditionally, so provide the SDK path, release signing values and dummy
+      # bintray values before Gradle configures the modules.
+      - name: Write local.properties
+        env:
+          YESPDF_STORE_PASSWORD: ${{ secrets.YESPDF_STORE_PASSWORD }}
+          YESPDF_KEY_ALIAS: ${{ secrets.YESPDF_KEY_ALIAS }}
+          YESPDF_KEY_PASSWORD: ${{ secrets.YESPDF_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          {
+            echo "sdk.dir=$SDK_DIR"
+            echo "STORE_FILE_NAME=$RUNNER_TEMP/yespdf-release.jks"
+            printf 'KEYSTORE_PASSWORD=%s\n' "$YESPDF_STORE_PASSWORD"
+            printf 'STORE_ALIAS=%s\n' "$YESPDF_KEY_ALIAS"
+            printf 'KEY_PASSWORD=%s\n' "$YESPDF_KEY_PASSWORD"
+            echo "bintray.user=ci"
+            echo "bintray.apikey=ci"
+          } > local.properties
+          chmod 600 local.properties
+
+      - name: Verify tag matches app version
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(grep -m1 'versionName' app/build.gradle | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle | awk '{print $2}')
+          if [ "v${VERSION_NAME}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match versionName ${VERSION_NAME} (expected v${VERSION_NAME})."
+            exit 1
+          fi
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "Building YESPDF v${VERSION_NAME} (versionCode ${VERSION_CODE})."
+
+      - name: Cache Gradle wrapper and caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: release-gradle-${{ runner.os }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', '**/*.gradle') }}
+          restore-keys: |
+            release-gradle-${{ runner.os }}-
+            gradle-${{ runner.os }}-
+
+      - name: Build release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace --console=plain
+
+      - name: Verify signature and package release files
+        env:
+          YESPDF_STORE_PASSWORD: ${{ secrets.YESPDF_STORE_PASSWORD }}
+          YESPDF_KEY_ALIAS: ${{ secrets.YESPDF_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          mkdir -p dist
+          APKSIGNER="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/29.0.3/apksigner"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee dist/apksigner-verify.txt
+          cp "$APK" dist/yespdf.apk
+          APK_SHA256=$(sha256sum dist/yespdf.apk | awk '{print $1}')
+          echo "${APK_SHA256}  yespdf.apk" > dist/yespdf.apk.sha256
+          CERT_SHA256=$(keytool -list -v -keystore "$RUNNER_TEMP/yespdf-release.jks" \
+            -storepass "$YESPDF_STORE_PASSWORD" -alias "$YESPDF_KEY_ALIAS" \
+            | awk -F': ' '/SHA256:/{print $2; exit}')
+          if [ -z "$CERT_SHA256" ]; then
+            echo "::error::Could not read the release certificate fingerprint."
+            exit 1
+          fi
+          echo "APK_SHA256=$APK_SHA256" >> "$GITHUB_ENV"
+          echo "CERT_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
+          echo "APK SHA-256: $APK_SHA256"
+          echo "Signing certificate SHA-256: $CERT_SHA256"
+
+      - name: Prepare release notes
+        run: |
+          set -euo pipefail
+          cat > dist/release-notes.md <<EOF
+          ## YESPDF v${VERSION_NAME}
+
+          ### 更新内容
+          - 阅读页「更多」新增 **按页面宽度** 模式：自动逐页裁掉左右留白，正文按页宽显示（不裁上下）。
+          - 首次打开某个 PDF 时先立即显示整页，后台分析完成后自动按页面宽度裁切，不再阻塞打开；分析结果会被缓存，同一 PDF 再次打开直接按页面宽度显示。
+          - 修复启动时因夜间模式监听器造成的重复加载。
+
+          ### 安装包
+          - 文件：\`yespdf.apk\`
+          - versionName：\`${VERSION_NAME}\`
+          - versionCode：\`${VERSION_CODE}\`
+          - APK SHA-256：\`${APK_SHA256}\`
+          - 签名证书 SHA-256：\`${CERT_SHA256}\`
+
+          ### 安装提示
+          - 本 APK 使用本仓库自己的发布密钥签名；如果你手机里已安装其他签名的 YESPDF（例如上游官方版），直接覆盖会失败，请先备份数据并卸载旧版再安装。
+          EOF
+          cat dist/release-notes.md
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: yespdf-release-apk
+          path: |
+            dist/yespdf.apk
+            dist/yespdf.apk.sha256
+            dist/apksigner-verify.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/yespdf.apk \
+            dist/yespdf.apk.sha256 \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file dist/release-notes.md \
+            --verify-tag
